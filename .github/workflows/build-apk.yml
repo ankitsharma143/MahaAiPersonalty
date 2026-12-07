@@ -1,0 +1,206 @@
+name: Build Signed Android APK & Windows EXE (Auto-Unzip Ready)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      live_url:
+        description: 'Optional Live URL (e.g. GitHub Pages or Vercel URL) for automatic index.html updates'
+        required: false
+        default: ''
+
+jobs:
+  build-signed-apk:
+    name: Build Signed Release Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Extract ZIP if only ZIP file was uploaded
+        run: |
+          if [ ! -f "package.json" ]; then
+            ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Detected uploaded ZIP: $ZIP_FILE — extracting..."
+              unzip -o "$ZIP_FILE" -d _extracted
+              if [ -f "_extracted/package.json" ]; then
+                cp -rn _extracted/. .
+              else
+                SUBDIR=$(find _extracted -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
+                cp -rn "$SUBDIR"/. .
+              fi
+              rm -rf _extracted
+            fi
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Android Gradle & Keytool)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Configure Live Auto-Update URL (if APP_LIVE_URL is set)
+        env:
+          LIVE_URL: ${{ github.event.inputs.live_url || vars.APP_LIVE_URL }}
+        run: |
+          if [ -n "$LIVE_URL" ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.server = cfg.server || {};
+              cfg.server.url = process.env.LIVE_URL;
+              cfg.server.cleartext = true;
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            '
+          fi
+
+      - name: Add Android platform & sync Capacitor
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android permissions
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.CAMERA" \/>\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" \/>/' "$MANIFEST"
+          fi
+
+      - name: Prepare Release Signing Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="android/app/maha-release-key.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+            echo "SIGN_STORE_PASS=$STORE_PASS" >> $GITHUB_ENV
+            echo "SIGN_KEY_ALIAS=${KEY_ALIAS:-mahaai}" >> $GITHUB_ENV
+            echo "SIGN_KEY_PASS=${KEY_PASS:-$STORE_PASS}" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias mahaai \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass MahaRelease2026! \
+              -keypass MahaRelease2026! \
+              -dname "CN=MAHA AI Personality Studio, OU=Mobile, O=MAHA AI, L=Lucknow, ST=UP, C=IN"
+            echo "SIGN_STORE_PASS=MahaRelease2026!" >> $GITHUB_ENV
+            echo "SIGN_KEY_ALIAS=mahaai" >> $GITHUB_ENV
+            echo "SIGN_KEY_PASS=MahaRelease2026!" >> $GITHUB_ENV
+          fi
+
+      - name: Inject Release Signing Config into Gradle
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          gradle = Path("android/app/build.gradle")
+          text = gradle.read_text(encoding="utf-8")
+          signing_block = """
+              signingConfigs {
+                  release {
+                      storeFile file("maha-release-key.jks")
+                      storePassword System.getenv("SIGN_STORE_PASS")
+                      keyAlias System.getenv("SIGN_KEY_ALIAS")
+                      keyPassword System.getenv("SIGN_KEY_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                      proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+                  }
+              }
+          """
+          if "signingConfigs {" not in text:
+              idx = text.find("buildTypes {")
+              if idx != -1:
+                  end = text.find("}", text.find("}", idx) + 1) + 1
+                  text = text[:idx] + signing_block.strip() + text[end:]
+              gradle.write_text(text, encoding="utf-8")
+          EOF
+
+      - name: Build Signed Release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Verify APK Signature
+        run: jarsigner -verify -verbose -certs android/app/build/outputs/apk/release/app-release.apk | tail -n 10
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAHA-AI-Personality-Studio-Signed-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+
+  build-windows-exe:
+    name: Build Windows Desktop EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Extract ZIP if only ZIP file was uploaded
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "package.json")) {
+            $zip = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
+            if ($zip) {
+              Write-Host "Extracting $($zip.Name)..."
+              Expand-Archive -Path $zip.FullName -DestinationPath "_extracted" -Force
+              $pkg = Get-ChildItem -Path "_extracted" -Filter "package.json" -Recurse | Select-Object -First 1
+              Copy-Item -Path "$($pkg.DirectoryName)\*" -Destination "." -Recurse -Force
+              Remove-Item "_extracted" -Recurse -Force
+            }
+          }
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Configure Live Auto-Update URL (if APP_LIVE_URL is set)
+        shell: pwsh
+        env:
+          LIVE_URL: ${{ github.event.inputs.live_url || vars.APP_LIVE_URL }}
+        run: |
+          if ($env:LIVE_URL) {
+            node -e "const fs=require('fs');const c=JSON.parse(fs.readFileSync('capacitor.config.json','utf8'));c.server=c.server||{};c.server.url=process.env.LIVE_URL;fs.writeFileSync('capacitor.config.json',JSON.stringify(c,null,2));"
+          }
+
+      - name: Build Windows Portable & Installer EXE
+        run: npx electron-builder --win portable nsis --publish never
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAHA-AI-Personality-Studio-Windows-EXE
+          path: dist-exe/*.exe
+          retention-days: 30
+          
